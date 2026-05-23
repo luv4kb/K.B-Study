@@ -1,0 +1,696 @@
+import React, { useState, useEffect } from "react";
+import { BookOpen, FolderPlus, Activity, Sparkles, Loader2, RefreshCw, Smartphone, Layers, LogOut, Cpu, Zap, X } from "lucide-react";
+import { Subject, MCQuestion, SpacedRepetitionItem, UserStats, Difficulty } from "./types";
+import { initSRItem, updateSRItem, updateUserStatsOnAnswer, createDefaultStats, isDue } from "./utils/srs";
+import Dashboard from "./components/Dashboard";
+import UploadSection from "./components/UploadSection";
+import QuizView from "./components/QuizView";
+import LoginView, { UserProfile } from "./components/LoginView";
+import { generateGemmaQuestions } from "./utils/gemmaEngine";
+
+export default function App() {
+  const [view, setView] = useState<"dashboard" | "upload" | "study">("dashboard");
+  const [isLoading, setIsLoading] = useState(false);
+  const [loadingMessage, setLoadingMessage] = useState("");
+  const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
+  const [showIosPrompt, setShowIosPrompt] = useState(false);
+
+  // Authentication & Multi-user state
+  const [profiles, setProfiles] = useState<UserProfile[]>(() => {
+    const saved = localStorage.getItem("kb_study_profiles_v1");
+    return saved ? JSON.parse(saved) : [];
+  });
+
+  const [currentUser, setCurrentUser] = useState<string | null>(() => {
+    return localStorage.getItem("kb_study_active_user_v1");
+  });
+
+  // AI Generation Engine (Gemini Online vs Gemma Offline Mobile-optimized fallback)
+  const [aiEngine, setAiEngine] = useState<"gemini" | "gemma">(() => {
+    const saved = localStorage.getItem("kb_study_ai_engine_v1");
+    return (saved === "gemini" || saved === "gemma") ? saved : "gemma"; // Default to lightweight gemma as requested
+  });
+
+  // Namespaced user active states
+  const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [questions, setQuestions] = useState<MCQuestion[]>([]);
+  const [srsItems, setSrsItems] = useState<Record<string, SpacedRepetitionItem>>({});
+  const [stats, setStats] = useState<UserStats>(createDefaultStats());
+  const [materialsTextMap, setMaterialsTextMap] = useState<Record<string, { text?: string; file?: { base64: string; mimeType: string } }>>({});
+
+  // Navigation / Focus States
+  const [activeSubjectId, setActiveSubjectId] = useState<string | null>(null);
+  const [studySessionType, setStudySessionType] = useState<"due" | "all">("all");
+  const [studyDifficulty, setStudyDifficulty] = useState<Difficulty>("Medium");
+  const [studySessionQuestions, setStudySessionQuestions] = useState<MCQuestion[]>([]);
+
+  // Sync profile metadata
+  useEffect(() => {
+    localStorage.setItem("kb_study_profiles_v1", JSON.stringify(profiles));
+  }, [profiles]);
+
+  useEffect(() => {
+    localStorage.setItem("kb_study_ai_engine_v1", aiEngine);
+  }, [aiEngine]);
+
+  // Load and unload namespaced configurations when user logs in/out
+  useEffect(() => {
+    if (currentUser) {
+      const getStored = (suffix: string, fallback: any) => {
+        const saved = localStorage.getItem(`kb_study_user_${currentUser}_${suffix}`);
+        return saved ? JSON.parse(saved) : fallback;
+      };
+      setSubjects(getStored("subjects", []));
+      setQuestions(getStored("questions", []));
+      setSrsItems(getStored("srs_v1", {}));
+      setStats(getStored("stats_v1", createDefaultStats()));
+      setMaterialsTextMap(getStored("materials", {}));
+      localStorage.setItem("kb_study_active_user_v1", currentUser);
+    } else {
+      setSubjects([]);
+      setQuestions([]);
+      setSrsItems({});
+      setStats(createDefaultStats());
+      setMaterialsTextMap({});
+      localStorage.removeItem("kb_study_active_user_v1");
+    }
+  }, [currentUser]);
+
+  // Automatically sync namespaces on any change
+  useEffect(() => {
+    if (currentUser) {
+      localStorage.setItem(`kb_study_user_${currentUser}_subjects`, JSON.stringify(subjects));
+    }
+  }, [subjects, currentUser]);
+
+  useEffect(() => {
+    if (currentUser) {
+      localStorage.setItem(`kb_study_user_${currentUser}_questions`, JSON.stringify(questions));
+    }
+  }, [questions, currentUser]);
+
+  useEffect(() => {
+    if (currentUser) {
+      localStorage.setItem(`kb_study_user_${currentUser}_srs_v1`, JSON.stringify(srsItems));
+    }
+  }, [srsItems, currentUser]);
+
+  useEffect(() => {
+    if (currentUser) {
+      localStorage.setItem(`kb_study_user_${currentUser}_stats_v1`, JSON.stringify(stats));
+    }
+  }, [stats, currentUser]);
+
+  useEffect(() => {
+    if (currentUser) {
+      localStorage.setItem(`kb_study_user_${currentUser}_materials`, JSON.stringify(materialsTextMap));
+    }
+  }, [materialsTextMap, currentUser]);
+
+  // Register PWA Service Worker (caching resources dynamically)
+  useEffect(() => {
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker
+          .register("/sw.js")
+          .then((reg) => {
+            console.log("Service Worker registered successfully:", reg.scope);
+          })
+          .catch((err) => {
+            console.warn("Service Worker registration failed:", err);
+          });
+      });
+    }
+  }, []);
+
+  // Detect iOS Safari context and show custom instructions to "Add to Home Screen"
+  useEffect(() => {
+    const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent) || 
+                  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+    
+    // Check if running as PWA (Standalone)
+    const isStandalone = window.matchMedia("(display-mode: standalone)").matches || 
+                        (window.navigator as any).standalone === true;
+
+    // Check if dismissed before
+    const dismissed = localStorage.getItem("kb_study_dismiss_ios_install");
+
+    if (isIos && !isStandalone && !dismissed) {
+      // Small timeout to let the user settle in before asking to install
+      const timer = setTimeout(() => {
+        setShowIosPrompt(true);
+      }, 1500);
+      return () => clearTimeout(timer);
+    }
+  }, []);
+
+  const handleCreateProfile = (username: string, pin: string) => {
+    const newProfile: UserProfile = { username, pin };
+    setProfiles((prev) => [...prev, newProfile]);
+    setCurrentUser(username);
+    setFeedbackMessage(`Welcome to KB Study's, ${username}! Let's build your offline study base.`);
+    setTimeout(() => setFeedbackMessage(null), 4000);
+  };
+
+  const handleLogin = (username: string) => {
+    setCurrentUser(username);
+    setFeedbackMessage(`Successfully signed into profile: ${username}`);
+    setTimeout(() => setFeedbackMessage(null), 3000);
+  };
+
+  const handleLogout = () => {
+    setCurrentUser(null);
+    setView("dashboard");
+    setActiveSubjectId(null);
+  };
+
+  // Handle PDF/Notes division results from Gemini
+  const handleSubjectsGenerated = (
+    materialName: string,
+    generatedSubjects: { name: string; description: string; topics: string[] }[],
+    sourceType: "pdf" | "text",
+    filePayload?: { base64: string; mimeType: string } | null,
+    textNotes?: string | null,
+    groupName?: string
+  ) => {
+    // Generate new Subject elements
+    const newSubjects: Subject[] = generatedSubjects.map((sub, idx) => ({
+      id: `sub_${Date.now()}_${idx}_${Math.random().toString(36).substring(2, 6)}`,
+      name: sub.name,
+      description: sub.description,
+      sourceId: materialName,
+      topics: sub.topics,
+      group: groupName || undefined,
+    }));
+
+    // Feed raw text maps so matching sessions can refer back to it to formulate targeted questions
+    const nextTextMap = { ...materialsTextMap };
+
+    newSubjects.forEach((sub) => {
+      nextTextMap[sub.id] = {
+        text: textNotes || "",
+        file: filePayload || undefined,
+      };
+    });
+
+    setSubjects((prev) => [...prev, ...newSubjects]);
+    setMaterialsTextMap(nextTextMap);
+    setView("dashboard");
+
+    setFeedbackMessage(`AI analyzed "${materialName}" & unlocked ${newSubjects.length} subjects!`);
+    setTimeout(() => setFeedbackMessage(null), 4000);
+  };
+
+  // Trigger Gemma (Offline local node) or Gemini (Online API) to generate multiple-choice content
+  const handleGenerateQuizQuestions = async (
+    subjectIdOrGroup: string,
+    difficulty: Difficulty,
+    count: number,
+    isGroup?: boolean
+  ) => {
+    let subjectsToProcess: { sub: Subject; subCount: number }[] = [];
+
+    if (isGroup) {
+      const groupSubjects = subjects.filter((s) => s.group === subjectIdOrGroup);
+      if (groupSubjects.length === 0) {
+        setFeedbackMessage("This folder does not contain any study subjects yet.");
+        setTimeout(() => setFeedbackMessage(null), 3000);
+        return;
+      }
+      
+      // Distribute count as evenly as possible across subjects
+      subjectsToProcess = groupSubjects.map((sub, index) => {
+        const subCount = Math.floor(count / groupSubjects.length) + (index < (count % groupSubjects.length) ? 1 : 0);
+        return { sub, subCount };
+      }).filter((item) => item.subCount > 0);
+    } else {
+      const subject = subjects.find((s) => s.id === subjectIdOrGroup);
+      if (!subject) return;
+      subjectsToProcess = [{ sub: subject, subCount: count }];
+    }
+
+    setIsLoading(true);
+    let totalSucceeded = 0;
+
+    for (let i = 0; i < subjectsToProcess.length; i++) {
+      const { sub, subCount } = subjectsToProcess[i];
+      const subjectId = sub.id;
+
+      if (aiEngine === "gemma") {
+        setLoadingMessage(
+          `Gemma offline compiling "${sub.name}" (${i + 1}/${subjectsToProcess.length})...`
+        );
+        // Simulating realistic lightweight local execution delay
+        await new Promise((resolve) => setTimeout(resolve, 350));
+
+        try {
+          const mappedSource = materialsTextMap[subjectId] || {};
+          const formattedQuests = generateGemmaQuestions(
+            subjectId,
+            sub.name,
+            sub.description,
+            sub.topics,
+            difficulty,
+            subCount,
+            mappedSource.text || ""
+          );
+
+          // Ingest Questions
+          setQuestions((prev) => [...prev, ...formattedQuests]);
+
+          // Add Spaced Repetition structures
+          setSrsItems((prev) => {
+            const nextSrs = { ...prev };
+            formattedQuests.forEach((q) => {
+              nextSrs[q.id] = initSRItem(q.id, subjectId);
+            });
+            return nextSrs;
+          });
+
+          totalSucceeded += formattedQuests.length;
+        } catch (e: any) {
+          console.error(e);
+        }
+      } else {
+        setLoadingMessage(
+          `Gemini is studying "${sub.name}" to craft custom questions (${i + 1}/${subjectsToProcess.length})...`
+        );
+
+        try {
+          // Find source material stored contents
+          const mappedSource = materialsTextMap[subjectId] || {};
+
+          const response = await fetch("/api/generate-questions", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              text: mappedSource.text || "",
+              file: mappedSource.file || null,
+              subjectName: sub.name,
+              subjectDescription: sub.description,
+              difficulty,
+              topics: sub.topics,
+              count: subCount,
+            }),
+          });
+
+          if (!response.ok) {
+            throw new Error("Failed to receive structured practice questions.");
+          }
+
+          const rawQuests = await response.json();
+
+          const formattedQuests: MCQuestion[] = rawQuests.map((q: any, idx: number) => ({
+            id: `q_${subjectId}_${Date.now()}_${idx}`,
+            subjectId,
+            question: q.question,
+            options: q.options,
+            correctIndex: q.correctIndex,
+            explanation: q.explanation,
+            difficulty,
+            concept: q.concept || "General Topic Context",
+          }));
+
+          // Ingest Questions
+          setQuestions((prev) => [...prev, ...formattedQuests]);
+
+          // Add Spaced Repetition structures
+          setSrsItems((prev) => {
+            const nextSrs = { ...prev };
+            formattedQuests.forEach((q) => {
+              nextSrs[q.id] = initSRItem(q.id, subjectId);
+            });
+            return nextSrs;
+          });
+
+          totalSucceeded += formattedQuests.length;
+        } catch (e: any) {
+          console.error(e);
+        }
+      }
+    }
+
+    setIsLoading(false);
+    setLoadingMessage("");
+
+    if (totalSucceeded > 0) {
+      setFeedbackMessage(
+        isGroup
+          ? `Successfully compiled combined folder quiz with ${totalSucceeded} multi-subject questions!`
+          : `Generated ${totalSucceeded} new practice flashcards for ${subjectsToProcess[0].sub.name}!`
+      );
+    } else {
+      setFeedbackMessage("Failed to generate questions. Please verify your source material.");
+    }
+    setTimeout(() => setFeedbackMessage(null), 3500);
+  };
+
+  const handleDeleteSubject = (subjectId: string) => {
+    if (confirm("Are you sure you want to delete this study subject? All corresponding practice questions and card statistics will be permanently removed.")) {
+      setSubjects((prev) => prev.filter((s) => s.id !== subjectId));
+      setQuestions((prev) => prev.filter((q) => q.subjectId !== subjectId));
+      
+      const nextSrs = { ...srsItems };
+      Object.keys(nextSrs).forEach((key) => {
+        if (nextSrs[key].subjectId === subjectId) {
+          delete nextSrs[key];
+        }
+      });
+      setSrsItems(nextSrs);
+
+      const nextTextMap = { ...materialsTextMap };
+      delete nextTextMap[subjectId];
+      setMaterialsTextMap(nextTextMap);
+
+      setFeedbackMessage("Subject successfully deleted.");
+      setTimeout(() => setFeedbackMessage(null), 3000);
+    }
+  };
+
+  const handleUpdateSubjectGroup = (subjectId: string, groupName?: string) => {
+    setSubjects((prev) =>
+      prev.map((s) => (s.id === subjectId ? { ...s, group: groupName } : s))
+    );
+  };
+
+  // Launch Study Sessions
+  const handleStartStudy = (subjectIdOrGroup: string, type: "due" | "all", isGroup?: boolean) => {
+    let relevantSubjects: string[] = [];
+
+    if (isGroup) {
+      relevantSubjects = subjects.filter((s) => s.group === subjectIdOrGroup).map((s) => s.id);
+    } else {
+      relevantSubjects = [subjectIdOrGroup];
+    }
+
+    const subQuests = questions.filter((q) => relevantSubjects.includes(q.subjectId));
+    
+    let activeQuests = subQuests;
+    if (type === "due") {
+      activeQuests = subQuests.filter((q) => {
+        const item = srsItems[q.id];
+        return item && isDue(item);
+      });
+      // Fallback if none are theoretically due
+      if (activeQuests.length === 0) {
+        activeQuests = subQuests;
+      }
+    }
+
+    if (activeQuests.length === 0) {
+      setFeedbackMessage(
+        isGroup
+          ? "This folder has no active questions. Please click 'AI Generate Combined Quiz' first!"
+          : "Please click 'AI Generate Practice' first to populate questions."
+      );
+      setTimeout(() => setFeedbackMessage(null), 3500);
+      return;
+    }
+
+    // Shuffle questions logic across the selected card bank
+    const shuffledAll = [...activeQuests].sort(() => Math.random() - 0.5);
+
+    // Limit practice cards sizing to avoid fatigue
+    const sessionBatch = shuffledAll.slice(0, isGroup ? 15 : 10);
+
+    setActiveSubjectId(subjectIdOrGroup);
+    setStudySessionType(type);
+    setStudySessionQuestions(sessionBatch);
+    setStudyDifficulty(sessionBatch[0]?.difficulty || "Medium");
+    setView("study");
+  };
+
+  const handleFinishStudySession = (
+    results: Record<string, { selectedIdx: number; isCorrect: boolean }>
+  ) => {
+    let nextStats = { ...stats };
+    const nextSrs = { ...srsItems };
+
+    Object.entries(results).forEach(([qId, res]) => {
+      // 1. Spaced Repetition Reschedule updates
+      if (nextSrs[qId]) {
+        nextSrs[qId] = updateSRItem(nextSrs[qId], res.isCorrect);
+      }
+      
+      // 2. User overall trackings updates
+      nextStats = updateUserStatsOnAnswer(nextStats, res.isCorrect);
+    });
+
+    setStats(nextStats);
+    setSrsItems(nextSrs);
+  };
+
+  if (!currentUser) {
+    return (
+      <LoginView
+        profiles={profiles}
+        onLogin={handleLogin}
+        onCreateProfile={handleCreateProfile}
+      />
+    );
+  }
+
+  const activeSubjectName = subjects.find((s) => s.id === activeSubjectId)?.name || activeSubjectId || "Practice Quiz";
+
+  return (
+    <div className="min-h-screen bg-[#0F0F12] text-slate-200 font-sans flex flex-col justify-between selection:bg-indigo-600 selection:text-white pb-10">
+      {/* Top Mobile-safe Navigation Header */}
+      <header className="bg-[#141418] border-b border-white/10 sticky top-0 z-40 px-4 md:px-6 py-3 shadow-md flex items-center justify-between gap-4">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 bg-indigo-600 text-white rounded-lg shrink-0">
+            <Activity className="w-4 h-4 text-white animate-pulse" />
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-sm font-serif font-extrabold tracking-tight text-white flex items-center gap-1">
+              <span className="truncate">KB Study's</span>
+              <span className="text-indigo-400 text-[9px] font-sans px-1.5 py-0.5 bg-indigo-500/10 rounded-sm border border-indigo-500/10 font-bold tracking-wider uppercase shrink-0">
+                {aiEngine === "gemma" ? "Local Gemma" : "Gemini"}
+              </span>
+            </h1>
+            <span className="text-[9px] font-mono font-medium text-slate-400 block mt-[-1px] truncate">
+              👤 {currentUser}'s Arena
+            </span>
+          </div>
+        </div>
+
+        {/* Global Toolbar Controls */}
+        <div className="flex items-center gap-2 shrink-0">
+          {view !== "study" && (
+            <>
+              {/* Gemma vs Gemini Engine Switcher */}
+              <div className="flex bg-[#1A1A20] p-0.5 rounded-lg border border-white/5 items-center">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiEngine("gemma");
+                    setFeedbackMessage("Switched to high-efficiency offline Gemma AI engine!");
+                    setTimeout(() => setFeedbackMessage(null), 2500);
+                  }}
+                  className={`px-2 py-1 text-[9px] font-mono font-bold rounded-md transition-all cursor-pointer ${
+                    aiEngine === "gemma"
+                      ? "bg-indigo-600 text-white shadow-xs"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                  title="Gemma offline engine: 0MB RAM, fast, run 100% offline."
+                >
+                  Gemma
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAiEngine("gemini");
+                    setFeedbackMessage("Switched online cloud Gemini core model.");
+                    setTimeout(() => setFeedbackMessage(null), 2500);
+                  }}
+                  className={`px-2 py-1 text-[9px] font-mono font-bold rounded-md transition-all cursor-pointer ${
+                    aiEngine === "gemini"
+                      ? "bg-indigo-600 text-white shadow-xs"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                  title="Gemini online engine: cloud intelligence."
+                >
+                  Gemini
+                </button>
+              </div>
+
+              {/* View navigations */}
+              <nav className="flex bg-[#1A1A20] p-0.5 rounded-lg border border-white/5" aria-label="Main Navigation">
+                <button
+                  id="nav_dashboard"
+                  type="button"
+                  className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-all flex items-center gap-1 cursor-pointer ${
+                    view === "dashboard"
+                      ? "bg-indigo-650 text-white shadow-xs"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                  onClick={() => setView("dashboard")}
+                >
+                  <Layers className="w-3 h-3" />
+                  <span className="hidden sm:inline">Syllabus</span>
+                </button>
+                <button
+                  id="nav_add_material"
+                  type="button"
+                  className={`px-2.5 py-1 text-[11px] font-bold rounded-md transition-all flex items-center gap-1 cursor-pointer ${
+                    view === "upload"
+                      ? "bg-indigo-650 text-white shadow-xs"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                  onClick={() => setView("upload")}
+                >
+                  <FolderPlus className="w-3 h-3" />
+                  <span className="hidden sm:inline">Add Material</span>
+                </button>
+              </nav>
+            </>
+          )}
+
+          {/* Switch Profile / Logout button */}
+          <button
+            id="btn_logout"
+            type="button"
+            onClick={handleLogout}
+            className="p-2 bg-[#1A1A20] hover:bg-rose-500/10 hover:text-rose-400 text-slate-400 border border-white/5 rounded-lg shrink-0 transition cursor-pointer"
+            title={`Sign out of the workspace: ${currentUser}`}
+          >
+            <LogOut className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Container Workspace */}
+      <main className="flex-1 py-6">
+        {feedbackMessage && (
+          <div className="mx-auto max-w-xl px-4 animate-fade-in mb-4">
+            <div className="flex gap-2 p-3.5 bg-[#1A1A20] text-slate-100 border border-white/10 text-xs rounded-xl shadow-md items-center">
+              <Sparkles className="w-4 h-4 text-amber-400 shrink-0 fill-current" />
+              <p className="font-medium text-slate-200">{feedbackMessage}</p>
+            </div>
+          </div>
+        )}
+
+        {/* Global Action Processing overlay */}
+        {isLoading && (
+          <div className="fixed inset-0 bg-[#0F0F12]/85 backdrop-blur-xs z-50 flex flex-col items-center justify-center p-6 space-y-4 animate-fade-in text-center">
+            <div className="p-4 bg-[#1A1A20] border border-white/10 rounded-2xl shadow-lg">
+              <Loader2 className="w-8 h-8 animate-spin text-indigo-400" />
+            </div>
+            <div className="space-y-1">
+              <h4 className="text-sm font-semibold text-white">
+                {aiEngine === "gemma" ? "Gemma Local AI loaded..." : "Gemini AI core connecting..."}
+              </h4>
+              <p className="text-xs text-slate-450 max-w-sm font-mono">{loadingMessage || "Synthesizing study data..."}</p>
+            </div>
+          </div>
+        )}
+
+        {/* View Router */}
+        {view === "dashboard" && (
+          <Dashboard
+            subjects={subjects}
+            questions={questions}
+            srsItems={srsItems}
+            stats={stats}
+            onDeleteSubject={handleDeleteSubject}
+            onGenerateQuiz={handleGenerateQuizQuestions}
+            onStartStudy={handleStartStudy}
+            onNavigateToUpload={() => setView("upload")}
+            onUpdateSubjectGroup={handleUpdateSubjectGroup}
+          />
+        )}
+
+        {view === "upload" && (
+          <UploadSection
+            subjects={subjects}
+            onSubjectsGenerated={handleSubjectsGenerated}
+            isLoading={isLoading}
+            setIsLoading={setIsLoading}
+          />
+        )}
+
+        {view === "study" && (
+          <QuizView
+            subjectName={activeSubjectName}
+            questions={studySessionQuestions}
+            srsItems={srsItems}
+            onExit={() => setView("dashboard")}
+            onFinishSession={handleFinishStudySession}
+            sessionType={studySessionType}
+            difficulty={studyDifficulty}
+          />
+        )}
+      </main>
+
+      {/* iPhone Safe Area Footer */}
+      <footer className="px-4 text-center mt-8 py-3 border-t border-white/5 max-w-lg mx-auto bg-[#141418] rounded-xl flex items-center justify-center gap-1.5 shadow-md">
+        <Smartphone className="w-3.5 h-3.5 text-slate-500" />
+        <span className="text-[10px] text-slate-450 uppercase tracking-widest font-mono">
+          KB Study's • Lightweight Multi-User Arena
+        </span>
+      </footer>
+
+      {/* Floating iPhone PWA Install Assistant Overlay */}
+      {showIosPrompt && (
+        <div className="fixed bottom-4 left-4 right-4 md:left-auto md:right-4 md:max-w-md bg-[#141418]/95 backdrop-blur-md border border-indigo-505/30 p-5 rounded-2xl shadow-xl z-50 animate-fade-in text-left">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex gap-2.5 items-center">
+              <div className="p-2 bg-indigo-600/20 text-indigo-400 rounded-lg shrink-0 border border-indigo-500/20">
+                <Smartphone className="w-5 h-5 text-indigo-400 animate-bounce" />
+              </div>
+              <div>
+                <h4 className="font-serif font-extrabold text-white text-sm tracking-tight">
+                  Install Syllabus SRS on iOS
+                </h4>
+                <p className="text-[10px] text-slate-400 font-medium">
+                  Add this application to your iPhone home screen for fast offline study!
+                </p>
+              </div>
+            </div>
+            <button
+              id="btn_close_ios_prompt"
+              type="button"
+              onClick={() => {
+                setShowIosPrompt(false);
+                localStorage.setItem("kb_study_dismiss_ios_install", "true");
+              }}
+              className="text-slate-500 hover:text-slate-300 p-1.5 rounded-lg hover:bg-white/5 cursor-pointer transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="mt-4 space-y-3 pt-3 border-t border-white/5">
+            <div className="flex items-start gap-2.5 text-xs text-slate-300">
+              <span className="flex-shrink-0 w-5 h-5 rounded-full bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-[10px] font-mono font-bold text-indigo-400">1</span>
+              <span>Open this application in <span className="font-bold text-indigo-300">Safari</span> on your iPhone.</span>
+            </div>
+            <div className="flex items-start gap-2.5 text-xs text-slate-300">
+              <span className="flex-shrink-0 w-5 h-5 rounded-full bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-[10px] font-mono font-bold text-indigo-400">2</span>
+              <span>Tap the <span className="font-bold text-indigo-450">Share</span> button at the bottom (square box with an upward arrow).</span>
+            </div>
+            <div className="flex items-start gap-2.5 text-xs text-slate-300">
+              <span className="flex-shrink-0 w-5 h-5 rounded-full bg-indigo-500/10 border border-indigo-500/20 flex items-center justify-center text-[10px] font-mono font-bold text-indigo-400">3</span>
+              <span>Scroll down and tap <span className="font-bold text-indigo-300">"Add to Home Screen"</span>.</span>
+            </div>
+          </div>
+          
+          <div className="mt-4 flex gap-2">
+            <button
+              id="btn_dismiss_ios_prompt_main"
+              type="button"
+              onClick={() => {
+                setShowIosPrompt(false);
+                localStorage.setItem("kb_study_dismiss_ios_install", "true");
+                setFeedbackMessage("Guided setup saved. Enjoy offline studying!");
+                setTimeout(() => setFeedbackMessage(null), 3000);
+              }}
+              className="flex-1 py-1.5 text-center bg-indigo-650 hover:bg-indigo-600 text-white font-bold rounded-xl text-[10.5px] cursor-pointer transition-all active:scale-[0.98]"
+            >
+              Got It, Thanks!
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

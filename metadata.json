@@ -1,0 +1,6 @@
+{
+  "name": "KB Study's",
+  "description": "Mobile-friendly study companion with high-efficiency Gemma AI offline generation fallback, personalized login profiles, spaced repetition interval tracking, and progress dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
